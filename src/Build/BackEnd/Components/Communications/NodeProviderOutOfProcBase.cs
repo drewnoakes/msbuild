@@ -401,7 +401,7 @@ namespace Microsoft.Build.BackEnd
 
                     // Now try to connect to it.
                     MSBuildEventSource.Log.NodePipeConnectStart(nodeId, msbuildProcess.Id);
-                    Stream nodeStream = TryConnectToProcess(msbuildProcess.Id, TimeoutForNewNodeCreation, nodeLaunchData.Handshake, out HandshakeResult result);
+                    Stream nodeStream = TryConnectToProcess(msbuildProcess.Id, TimeoutForNewNodeCreation, nodeLaunchData.Handshake, out HandshakeResult result, msbuildProcess);
                     MSBuildEventSource.Log.NodePipeConnectStop(nodeId, msbuildProcess.Id, succeeded: nodeStream != null);
                     if (nodeStream != null)
                     {
@@ -413,25 +413,57 @@ namespace Microsoft.Build.BackEnd
                         return true;
                     }
 
-                    if (msbuildProcess.HasExited)
+                    bool isDeterministicHandshakeFailure = result.Status is HandshakeStatus.VersionMismatch
+                        or HandshakeStatus.OldMSBuild
+                        or HandshakeStatus.EndiannessMismatch;
+
+                    try
                     {
-                        if (Traits.Instance.DebugNodeCommunication)
+                        if (msbuildProcess.HasExited)
                         {
-                            try
+                            if (Traits.Instance.DebugNodeCommunication)
                             {
-                                CommunicationsUtilities.Trace($"Could not connect to node with PID {msbuildProcess.Id}; it has exited with exit code {msbuildProcess.ExitCode}. This can indicate a crash at startup");
-                            }
-                            catch (InvalidOperationException)
-                            {
-                                // This case is common on Windows where we called CreateProcess and the Process object
-                                // can't get the exit code.
-                                CommunicationsUtilities.Trace($"Could not connect to node with PID {msbuildProcess.Id}; it has exited with unknown exit code. This can indicate a crash at startup");
+                                try
+                                {
+                                    CommunicationsUtilities.Trace($"Could not connect to node with PID {msbuildProcess.Id}; it has exited with exit code {msbuildProcess.ExitCode}. This can indicate a crash at startup");
+                                }
+                                catch (InvalidOperationException)
+                                {
+                                    // This case is common on Windows where we called CreateProcess and the Process object
+                                    // can't get the exit code.
+                                    CommunicationsUtilities.Trace($"Could not connect to node with PID {msbuildProcess.Id}; it has exited with unknown exit code. This can indicate a crash at startup");
+                                }
                             }
                         }
+                        else if (isDeterministicHandshakeFailure || !nodeReuseRequested)
+                        {
+                            // We just launched this process and failed to connect to it. Either the child explicitly
+                            // rejected our handshake (retrying with the same launch data will fail identically) or node
+                            // reuse is disabled (so no other build can reuse this node). Terminate it so it does not
+                            // linger for NodeConnectionTimeout and hold inherited stdout/stderr handles open.
+                            CommunicationsUtilities.Trace($"Could not connect to node with PID {msbuildProcess.Id} (status: {result.Status}); terminating orphaned child process.");
+                            try
+                            {
+                                msbuildProcess.Kill();
+                            }
+                            catch (Exception ex) when (!ExceptionHandling.IsCriticalException(ex))
+                            {
+                                CommunicationsUtilities.Trace($"Failed to terminate orphaned node with PID {msbuildProcess.Id}: {ex.Message}");
+                            }
+                        }
+                        else
+                        {
+                            CommunicationsUtilities.Trace($"Could not connect to node with PID {msbuildProcess.Id}; it is still running. This can occur when two multiprocess builds run in parallel and the other one 'stole' this node");
+                        }
                     }
-                    else
+                    finally
                     {
-                        CommunicationsUtilities.Trace($"Could not connect to node with PID {msbuildProcess.Id}; it is still running. This can occur when two multiprocess builds run in parallel and the other one 'stole' this node");
+                        msbuildProcess.Dispose();
+                    }
+
+                    if (isDeterministicHandshakeFailure)
+                    {
+                        break;
                     }
                 }
 
@@ -809,10 +841,41 @@ namespace Microsoft.Build.BackEnd
         /// <summary>
         /// Attempts to connect to the specified process.
         /// </summary>
-        private Stream TryConnectToProcess(int nodeProcessId, int timeout, Handshake handshake, out HandshakeResult result)
+        private Stream TryConnectToProcess(int nodeProcessId, int timeout, Handshake handshake, out HandshakeResult result, Process nodeProcess = null)
         {
             // Try and connect to the process.
             string pipeName = NamedPipeUtil.GetPlatformSpecificPipeName(nodeProcessId);
+
+            using CancellationTokenSource processExitCts = nodeProcess is not null ? new CancellationTokenSource() : null;
+            EventHandler exitedHandler = null;
+            if (nodeProcess is not null)
+            {
+                exitedHandler = (_, _) =>
+                {
+                    try
+                    {
+                        processExitCts.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Connection attempt already finished and disposed processExitCts.
+                    }
+                };
+
+                try
+                {
+                    nodeProcess.EnableRaisingEvents = true;
+                    nodeProcess.Exited += exitedHandler;
+                    if (nodeProcess.HasExited)
+                    {
+                        processExitCts.Cancel();
+                    }
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                {
+                    // Process may have already exited or access may be denied; fall back to normal timeout.
+                }
+            }
 
 #pragma warning disable SA1111, SA1009 // Closing parenthesis should be on line of last parameter
             NamedPipeClientStream nodeStream = new NamedPipeClientStream(
@@ -829,14 +892,15 @@ namespace Microsoft.Build.BackEnd
 
             try
             {
-                if (TryConnectToPipeStream(nodeStream, pipeName, handshake, timeout, out result))
+                if (TryConnectToPipeStream(nodeStream, pipeName, handshake, timeout, out result, processExitCts?.Token ?? CancellationToken.None))
                 {
-                    return nodeStream;
+                    NamedPipeClientStream connectedStream = nodeStream;
+                    nodeStream = null;
+                    return connectedStream;
                 }
                 else
                 {
                     CommunicationsUtilities.Trace($"Failed to connect to pipe {pipeName}. {result.ErrorMessage.TrimEnd()}");
-                    nodeStream?.Dispose();
                     return null;
                 }
             }
@@ -847,10 +911,24 @@ namespace Microsoft.Build.BackEnd
                 // IOException -- Couldn't connect, already in use.
                 // TimeoutException -- Couldn't connect, might not be a node.
                 // InvalidOperationException – Couldn’t connect, probably a different build
+                // OperationCanceledException -- Newly launched child process exited before opening the pipe.
                 CommunicationsUtilities.Trace($"Failed to connect to pipe {pipeName}. {e.Message.TrimEnd()}");
-
-                // If we don't close any stream, we might hang up the child
+            }
+            finally
+            {
+                // If we don't close any stream on failure, we might hang up the child.
                 nodeStream?.Dispose();
+
+                if (nodeProcess is not null && exitedHandler is not null)
+                {
+                    try
+                    {
+                        nodeProcess.Exited -= exitedHandler;
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                    {
+                    }
+                }
             }
 
             result = HandshakeResult.Failure(HandshakeStatus.Undefined, "Check the COMM traces to diagnose the issue with communication.");
@@ -864,9 +942,16 @@ namespace Microsoft.Build.BackEnd
         /// <remarks>
         /// Reused by MSBuild server client <see cref="Experimental.MSBuildClient"/>.
         /// </remarks>
-        internal static bool TryConnectToPipeStream(NamedPipeClientStream nodeStream, string pipeName, Handshake handshake, int timeout, out HandshakeResult result)
+        internal static bool TryConnectToPipeStream(NamedPipeClientStream nodeStream, string pipeName, Handshake handshake, int timeout, out HandshakeResult result, CancellationToken cancellationToken = default)
         {
-            nodeStream.Connect(timeout);
+            if (cancellationToken.CanBeCanceled)
+            {
+                nodeStream.ConnectAsync(timeout, cancellationToken).GetAwaiter().GetResult();
+            }
+            else
+            {
+                nodeStream.Connect(timeout);
+            }
 
 #if !FEATURE_PIPEOPTIONS_CURRENTUSERONLY
             if (NativeMethodsShared.IsWindows)

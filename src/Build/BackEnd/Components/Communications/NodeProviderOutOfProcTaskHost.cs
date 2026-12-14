@@ -8,7 +8,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
+#if !NET
 using Microsoft.Build.Exceptions;
+#endif
 using Microsoft.Build.Framework;
 using Microsoft.Build.Internal;
 using Microsoft.Build.Shared;
@@ -519,6 +521,16 @@ namespace Microsoft.Build.BackEnd
 
         private static string GetMSBuildPath(in TaskHostParameters taskHostParameters)
         {
+#if NET
+            // When running on .NET, always launch the .NET TaskHost from the current MSBuild's own
+            // tools directory rather than $(NetCoreSdkRoot) (taskHostParameters.MSBuildAssemblyPath).
+            // On .NET, ResolveAppHostOrFallback omits toolsDirectory from the Handshake so both
+            // parent and child derive it from BuildEnvironmentHelper (which resolves symlinks).
+            // Launching from a different SDK directory (e.g. when an outer `dotnet test` pinned by
+            // global.json sets MSBuildSDKsPath to an older SDK) would cause a handshake salt mismatch
+            // and MSB4216.
+            return BuildEnvironmentHelper.Instance.CurrentMSBuildToolsDirectory;
+#else
             if (taskHostParameters.MSBuildAssemblyPath != null)
             {
                 ValidateNetHostSdkVersion(taskHostParameters.MSBuildAssemblyPath);
@@ -526,12 +538,7 @@ namespace Microsoft.Build.BackEnd
                 return taskHostParameters.MSBuildAssemblyPath;
             }
 
-#if NET
-            // In .NET we resolve the full path based on the tools directory that points to the directory with App Host
-            return BuildEnvironmentHelper.Instance.CurrentMSBuildToolsDirectory;
-#else
             throw new InvalidProjectFileException(ResourceUtilities.GetResourceString("NETHostTaskLoad_Failed"));
-#endif
 
             static void ValidateNetHostSdkVersion(string path)
             {
@@ -553,8 +560,10 @@ namespace Microsoft.Build.BackEnd
                     throw new InvalidProjectFileException(ResourceUtilities.FormatResourceStringIgnoreCodeAndKeyword("NETHostVersion_Failed", sdkVersion, MinimumSdkVersion));
                 }
             }
+#endif
         }
 
+#if !NET
         /// <summary>
         /// Extracts the major version number from an SDK directory path by parsing the last directory name.
         /// </summary>
@@ -594,6 +603,7 @@ namespace Microsoft.Build.BackEnd
                 ? majorVersion
                 : null;
         }
+#endif
 
         private static string GetOrInitializeX64Clr2Path(string toolName, string basePath64)
         {

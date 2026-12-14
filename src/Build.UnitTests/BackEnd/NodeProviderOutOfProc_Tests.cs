@@ -2,7 +2,14 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Threading.Tasks;
 using Microsoft.Build.BackEnd;
+using Microsoft.Build.BackEnd.Logging;
+using Microsoft.Build.Execution;
+using Microsoft.Build.Internal;
 using Microsoft.Build.Shared;
 using Shouldly;
 using Xunit;
@@ -51,6 +58,58 @@ namespace Microsoft.Build.UnitTests.BackEnd
             {
                 return GetNodeReuseThreshold();
             }
+
+            public IList<NodeContext> TestGetNodes(
+                IBuildComponentHost componentHost,
+                NodeLaunchData launchData,
+                int nextNodeId,
+                INodePacketFactory factory)
+            {
+                ComponentHost = componentHost;
+                return GetNodes(launchData, nextNodeId, factory, _ => { }, _ => { }, 1);
+            }
+        }
+
+        private sealed class FakeNodeLauncher : INodeLauncher, IBuildComponent
+        {
+            private readonly Func<Process> _startProcess;
+
+            public int LaunchCount { get; private set; }
+
+            public FakeNodeLauncher(Func<Process> startProcess) => _startProcess = startProcess;
+
+            public Process Start(NodeLaunchData launchData, int nodeId)
+            {
+                LaunchCount++;
+                return _startProcess();
+            }
+
+            public void InitializeComponent(IBuildComponentHost host) { }
+
+            public void ShutdownComponent() { }
+        }
+
+        private sealed class FakeComponentHost : IBuildComponentHost
+        {
+            private readonly INodeLauncher _nodeLauncher;
+
+            public FakeComponentHost(INodeLauncher nodeLauncher) => _nodeLauncher = nodeLauncher;
+
+            public string Name => nameof(FakeComponentHost);
+
+            public BuildParameters BuildParameters { get; } = new();
+
+            public LegacyThreadingData LegacyThreadingData { get; } = new();
+
+            public ILoggingService LoggingService => null;
+
+            public void RegisterFactory(BuildComponentType factoryType, BuildComponentFactoryDelegate factory) { }
+
+            public IBuildComponent GetComponent(BuildComponentType type)
+                => type == BuildComponentType.NodeLauncher ? (IBuildComponent)_nodeLauncher : null;
+
+            public TComponent GetComponent<TComponent>(BuildComponentType type) where TComponent : IBuildComponent
+                => (TComponent)GetComponent(type);
         }
 
         [Fact]
@@ -145,6 +204,125 @@ namespace Microsoft.Build.UnitTests.BackEnd
             
             result.Length.ShouldBe(1);
             result[0].ShouldBeFalse();
+        }
+
+        [Fact]
+        public async Task StartNewNode_TerminatesOrphanedChildAndStopsRetrying_OnHandshakeMismatch()
+        {
+            List<Process> launchedProcesses = [];
+            List<NamedPipeServerStream> pipeServers = [];
+            List<Task> serverTasks = [];
+
+            try
+            {
+                var launcher = new FakeNodeLauncher(() =>
+                {
+                    ProcessStartInfo psi = NativeMethodsShared.IsWindows
+                        ? new ProcessStartInfo("ping.exe", "-n 60 127.0.0.1")
+                        : new ProcessStartInfo("/bin/sleep", "60");
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    psi.RedirectStandardOutput = true;
+                    psi.RedirectStandardError = true;
+
+                    Process proc = Process.Start(psi);
+                    launchedProcesses.Add(proc);
+
+                    string pipeName = NamedPipeUtil.GetPlatformSpecificPipeName(proc.Id);
+                    var pipeServer = new NamedPipeServerStream(
+                        pipeName,
+                        PipeDirection.InOut,
+                        1,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous,
+                        inBufferSize: 1024,
+                        outBufferSize: 1024);
+                    pipeServers.Add(pipeServer);
+
+                    // Simulate a child TaskHost rejecting handshake part 2 (salt mismatch)
+                    // and then staying alive waiting for another connection.
+                    serverTasks.Add(Task.Run(() =>
+                    {
+                        pipeServer.WaitForConnection();
+                        byte[] handshakeBytes = new byte[4 * 7 + 8];
+                        _ = pipeServer.Read(handshakeBytes, 0, handshakeBytes.Length);
+                        pipeServer.WriteIntForHandshake(2);
+                        pipeServer.Flush();
+                    }));
+
+                    // Return a separate Process handle so the test can still inspect HasExited after
+                    // StartNewNode disposes its Process instance.
+                    return Process.GetProcessById(proc.Id);
+                });
+
+                var host = new FakeComponentHost(launcher);
+                var provider = new TestableNodeProviderOutOfProcBase(systemWideNodeCount: 0);
+                var launchData = new NodeLaunchData(
+                    MSBuildLocation: "fake.exe",
+                    CommandLineArgs: "/nologo /nodemode:2 /nodereuse:False",
+                    Handshake: new Handshake(HandshakeOptions.TaskHost));
+
+                IList<NodeProviderOutOfProcBase.NodeContext> nodes = provider.TestGetNodes(host, launchData, 1, new NodePacketFactory());
+
+                nodes.Count.ShouldBe(0);
+                launcher.LaunchCount.ShouldBe(1, "Deterministic handshake mismatch should not retry 10 times.");
+                launchedProcesses.Count.ShouldBe(1);
+                launchedProcesses[0].WaitForExit(5000).ShouldBeTrue("Orphaned child process should be terminated on handshake mismatch.");
+
+                await Task.WhenAll(serverTasks);
+            }
+            finally
+            {
+                foreach (NamedPipeServerStream pipeServer in pipeServers)
+                {
+                    pipeServer.Dispose();
+                }
+
+                foreach (Process proc in launchedProcesses)
+                {
+                    try
+                    {
+                        if (!proc.HasExited)
+                        {
+                            proc.Kill();
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    proc.Dispose();
+                }
+            }
+        }
+
+        [Fact]
+        public void StartNewNode_CancelsPipeConnectWhenChildExitsImmediately()
+        {
+            var launcher = new FakeNodeLauncher(() =>
+            {
+                ProcessStartInfo psi = NativeMethodsShared.IsWindows
+                    ? new ProcessStartInfo("cmd.exe", "/c exit 1")
+                    : new ProcessStartInfo("/bin/sh", "-c \"exit 1\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                return Process.Start(psi);
+            });
+
+            var host = new FakeComponentHost(launcher);
+            var provider = new TestableNodeProviderOutOfProcBase(systemWideNodeCount: 0);
+            var launchData = new NodeLaunchData(
+                MSBuildLocation: "fake.exe",
+                CommandLineArgs: "/nologo /nodemode:2 /nodereuse:False",
+                Handshake: new Handshake(HandshakeOptions.TaskHost));
+
+            Stopwatch sw = Stopwatch.StartNew();
+            IList<NodeProviderOutOfProcBase.NodeContext> nodes = provider.TestGetNodes(host, launchData, 1, new NodePacketFactory());
+            sw.Stop();
+
+            nodes.Count.ShouldBe(0);
+            // Without process-exit cancellation, 10 retries * 30s timeout = 5 minutes.
+            sw.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(15));
         }
     }
 }

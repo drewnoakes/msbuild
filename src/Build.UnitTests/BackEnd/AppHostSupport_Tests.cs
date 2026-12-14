@@ -389,5 +389,36 @@ namespace Microsoft.Build.Engine.UnitTests.BackEnd
             useAppHost.ShouldBeFalse();
             launchPath.ShouldBe(msbuildDllPath);
         }
+
+#if NET
+        /// <summary>
+        /// Regression test for MSB4216 when an outer process (such as <c>dotnet test</c> pinned by
+        /// global.json) sets <c>MSBuildSDKsPath</c> to a different SDK version than the running
+        /// .NET MSBuild process. On .NET, the .NET TaskHost must launch from the current MSBuild's
+        /// own tools directory so its handshake salt matches the parent's.
+        /// </summary>
+        [Fact]
+        public void GetMSBuildLocationForNETRuntime_OnNetCore_UsesCurrentMSBuildToolsDirectory()
+        {
+            using TestEnvironment env = TestEnvironment.Create(_output);
+            string externalSdkDir = Path.Combine(env.CreateFolder().Path, "11.0.100");
+            Directory.CreateDirectory(externalSdkDir);
+
+            var taskHostParameters = new TaskHostParameters(
+                runtime: XMakeAttributes.MSBuildRuntimeValues.net,
+                architecture: XMakeAttributes.GetCurrentMSBuildArchitecture(),
+                dotnetHostPath: _dotnetHostPath,
+                msBuildAssemblyPath: externalSdkDir);
+
+            HandshakeOptions hostContext = CommunicationsUtilities.GetHandshakeOptions(
+                taskHost: true,
+                nodeReuse: false,
+                taskHostParameters: taskHostParameters);
+
+            (_, string msbuildPath) = NodeProviderOutOfProcTaskHost.GetMSBuildLocationForNETRuntime(hostContext, taskHostParameters);
+
+            msbuildPath.ShouldBe(BuildEnvironmentHelper.Instance.CurrentMSBuildToolsDirectory);
+        }
+#endif
     }
 }
